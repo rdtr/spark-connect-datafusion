@@ -21,6 +21,7 @@ use datafusion::logical_expr::{
 use crate::resolver::PlanResolver;
 use crate::resolver::error::{PlanError, PlanResult};
 use crate::resolver::formatter::PlanFormatter;
+use crate::resolver::function::signed_result;
 use crate::resolver::state::PlanResolverState;
 use crate::spec;
 
@@ -74,6 +75,24 @@ fn qualifier_matches(qualifier: &TableReference, parts: &[String], case_sensitiv
         .iter()
         .zip(parts.iter())
         .all(|(a, b)| name_eq(a, b, case_sensitive))
+}
+
+/// A function call by name only, as `call_function` sends it.
+fn call_function(
+    function_name: spec::ObjectName,
+    arguments: Vec<spec::Expr>,
+) -> spec::UnresolvedFunction {
+    spec::UnresolvedFunction {
+        function_name,
+        arguments,
+        named_arguments: vec![],
+        is_distinct: false,
+        is_user_defined_function: false,
+        is_internal: None,
+        ignore_nulls: None,
+        filter: None,
+        order_by: None,
+    }
 }
 
 impl PlanResolver<'_> {
@@ -404,17 +423,7 @@ impl PlanResolver<'_> {
                 function_name,
                 arguments,
             } => {
-                let function = spec::UnresolvedFunction {
-                    function_name,
-                    arguments,
-                    named_arguments: vec![],
-                    is_distinct: false,
-                    is_user_defined_function: false,
-                    is_internal: None,
-                    ignore_nulls: None,
-                    filter: None,
-                    order_by: None,
-                };
+                let function = call_function(function_name, arguments);
                 self.resolve_unresolved_function(function, schema, state)
                     .await
             }
@@ -1084,9 +1093,21 @@ impl PlanResolver<'_> {
         else {
             return Err(PlanError::internal("unresolved named window"));
         };
-        let function = self
-            .resolve_named_expression(window_function, schema, state)
-            .await?;
+        let function = match window_function {
+            spec::Expr::UnresolvedFunction(function) => {
+                self.resolve_function_without_cast(function, schema, state)
+                    .await?
+            }
+            spec::Expr::CallFunction {
+                function_name,
+                arguments,
+            } => {
+                let function = call_function(function_name, arguments);
+                self.resolve_function_without_cast(function, schema, state)
+                    .await?
+            }
+            other => self.resolve_named_expression(other, schema, state).await?,
+        };
         let partition_by = self
             .resolve_named_expressions(partition_by, schema, state)
             .await?;
@@ -1143,6 +1164,16 @@ impl PlanResolver<'_> {
             builder = builder.distinct();
         }
         let expr = builder.build()?;
+        // Spark's ranking functions return INT, where DataFusion's return UInt64. Any other
+        // unsigned result becomes the signed type Spark would use.
+        let expr = match &expr {
+            Expr::WindowFunction(w)
+                if matches!(w.fun.name(), "row_number" | "rank" | "dense_rank" | "ntile") =>
+            {
+                Expr::Cast(Cast::new(Box::new(expr), DataType::Int32))
+            }
+            _ => signed_result(expr, schema),
+        };
         let name = format!(
             "{} OVER ({})",
             function_name,

@@ -66,6 +66,25 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
+        let mut result = self
+            .resolve_function_without_cast(function, schema, state)
+            .await?;
+        // A bare window function gets its result type once the window is attached.
+        result.expr = match result.expr {
+            expr @ Expr::WindowFunction(_) => expr,
+            other => signed_result(other, schema),
+        };
+        Ok(result)
+    }
+
+    /// Resolves a function call but leaves an unsigned result as it is. A window needs the plain
+    /// function; it casts the result after the window is attached.
+    pub(crate) async fn resolve_function_without_cast(
+        &self,
+        function: spec::UnresolvedFunction,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedExpr> {
         let spec::UnresolvedFunction {
             function_name,
             arguments,
@@ -623,6 +642,20 @@ pub(crate) struct FunctionInput {
     pub ignore_nulls: Option<bool>,
     pub filter: Option<Box<Expr>>,
     pub order_by: Vec<SortExpr>,
+}
+
+/// Casts an unsigned integer result to the signed type Spark would use. Spark has no unsigned
+/// integer types and its clients cannot read them, but DataFusion functions such as
+/// `approx_distinct` or `regr_count` return `UInt64`.
+pub(crate) fn signed_result(expr: Expr, schema: &DFSchemaRef) -> Expr {
+    let data_type = match expr.get_type(schema) {
+        Ok(DataType::UInt8) => DataType::Int16,
+        Ok(DataType::UInt16) => DataType::Int32,
+        Ok(DataType::UInt32 | DataType::UInt64) => DataType::Int64,
+        // Not an unsigned integer, or the type is not known yet: leave the expression alone.
+        _ => return expr,
+    };
+    cast(expr, data_type)
 }
 
 fn cast(expr: Expr, data_type: DataType) -> Expr {
